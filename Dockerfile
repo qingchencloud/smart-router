@@ -3,10 +3,10 @@ FROM python:3.11-slim
 WORKDIR /app
 
 # 复制代码
-COPY router.py server.py ./
+COPY router.py server.py config.yaml ./
 
 # 安装依赖
-RUN pip install --no-cache-dir -U pip aiohttp
+RUN pip install --no-cache-dir -U pip aiohttp pyyaml
 
 # 暴露端口
 EXPOSE 30081

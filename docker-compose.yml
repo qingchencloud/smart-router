@@ -9,6 +9,8 @@ services:
       - .env
     environment:
       - NEW_API_URL=${NEW_API_URL:-http://host.docker.internal:30080/v1/chat/completions}
+    volumes:
+      - ./config.yaml:/app/config.yaml:ro
     extra_hosts:
       - "host.docker.internal:host-gateway"
 

@@ -12,7 +12,7 @@ from typing import Union
 from aiohttp import web
 import aiohttp
 
-from router import route, get_route_info, MODELS, NEW_API_URL, NEW_API_KEY
+from router import route, get_route_info, CONFIG, get_all_known_models
 
 client_session = None
 
@@ -25,13 +25,16 @@ async def get_client_session():
 
 
 async def handle_root(request: web.Request) -> web.Response:
+    # 从 CONFIG 获取所有已知模型
+    all_models = get_all_known_models()
+
     return web.json_response(
         {
             "service": "SmartRouter",
             "version": "1.0.0",
             "mode": "transparent-proxy",
-            "backend": NEW_API_URL,
-            "models": MODELS,
+            "backend": CONFIG["upstream"]["url"],
+            "models": all_models,
             "endpoints": ["/v1/chat/completions", "/v1/models", "/route"],
         },
         dumps=lambda x: json.dumps(x, ensure_ascii=False),
@@ -39,39 +42,49 @@ async def handle_root(request: web.Request) -> web.Response:
 
 
 async def handle_models(request: web.Request) -> web.Response:
+    # 基础特殊模型
+    special_models = [
+        {
+            "id": "auto",
+            "object": "model",
+            "created": 1677610602,
+            "owned_by": "smart-router",
+        },
+        {
+            "id": "smart-auto",
+            "object": "model",
+            "created": 1677610602,
+            "owned_by": "smart-router",
+        },
+        {
+            "id": "smart-premium",
+            "object": "model",
+            "created": 1677610602,
+            "owned_by": "smart-router",
+        },
+    ]
+
+    # 从 CONFIG["tiers"] 收集所有模型（去重）
+    seen_models = set()
+    tier_models = []
+    for tier_name, tier_config in CONFIG["tiers"].items():
+        for model in tier_config["models"]:
+            if model not in seen_models:
+                seen_models.add(model)
+                tier_models.append(
+                    {
+                        "id": model,
+                        "object": "model",
+                        "created": 1677610602,
+                        "owned_by": "smart-router",
+                    }
+                )
+
     models_data = {
         "object": "list",
-        "data": [
-            {
-                "id": "auto",
-                "object": "model",
-                "created": 1677610602,
-                "owned_by": "smart-router",
-            },
-            {
-                "id": "smart-auto",
-                "object": "model",
-                "created": 1677610602,
-                "owned_by": "smart-router",
-            },
-            {
-                "id": "smart-premium",
-                "object": "model",
-                "created": 1677610602,
-                "owned_by": "smart-router",
-            },
-        ]
-        + [
-            {
-                "id": m,
-                "object": "model",
-                "created": 1677610602,
-                "owned_by": "smart-router",
-            }
-            for tier in MODELS.values()
-            for m in tier
-        ],
+        "data": special_models + tier_models,
     }
+
     return web.json_response(
         models_data, dumps=lambda x: json.dumps(x, ensure_ascii=False)
     )
@@ -95,7 +108,8 @@ async def handle_route(request: web.Request) -> web.Response:
                 messages.append({"role": "system", "content": system_prompt})
             messages.append({"role": "user", "content": prompt})
 
-    result = get_route_info(messages, model)
+    session = await get_client_session()
+    result = await get_route_info(messages, model, data, session)
     return web.json_response(result, dumps=lambda x: json.dumps(x, ensure_ascii=False))
 
 
@@ -130,22 +144,30 @@ async def handle_chat_completions(
         )
 
     requested_model = data.get("model", "auto")
-    actual_model = route(messages, requested_model)
+
+    # 获取 session 用于异步路由调用
+    session = await get_client_session()
+
+    # route() 现在是 async，传入完整 data 和 session
+    actual_model = await route(messages, requested_model, data, session)
 
     forward_data = dict(data)
     forward_data["model"] = actual_model
 
-    session = await get_client_session()
+    # 从 CONFIG 获取上游配置
+    upstream_url = CONFIG["upstream"]["url"]
+    upstream_key = CONFIG["upstream"]["key"]
+
     headers = {
         "Content-Type": "application/json",
-        "Authorization": f"Bearer {NEW_API_KEY}",
+        "Authorization": f"Bearer {upstream_key}",
     }
 
     is_stream = data.get("stream", False)
 
     try:
         async with session.post(
-            NEW_API_URL, json=forward_data, headers=headers
+            upstream_url, json=forward_data, headers=headers
         ) as upstream_resp:
             if upstream_resp.status != 200:
                 error_body = await upstream_resp.text()
@@ -235,7 +257,7 @@ def print_startup_info(port: int):
     print("SmartRouter 透明代理服务启动")
     print("=" * 60)
     print(f"地址: http://localhost:{port}")
-    print(f"后端: {NEW_API_URL}")
+    print(f"后端: {CONFIG['upstream']['url']}")
     print()
     print("端点:")
     print("  GET  /                     - 服务信息")
@@ -245,11 +267,16 @@ def print_startup_info(port: int):
     print()
     print("特殊模型名称:")
     print("  auto / smart-auto          - 自动路由 (根据内容选择模型)")
-    print("  smart-premium              - 使用 claude-opus-4-6")
+    print("  smart-premium              - 使用 premium tier 模型")
     print()
     print("Tier 配置:")
-    for tier, models in MODELS.items():
-        print(f"  {tier}: {models[0]}")
+    for tier_name, tier_config in CONFIG["tiers"].items():
+        default_model = tier_config["models"][0] if tier_config["models"] else "无"
+        description = tier_config.get("description", "")
+        print(f"  {tier_name}: {default_model} ({description})")
+    print()
+    print(f"分类器模型: {CONFIG['classifier']['model']}")
+    print(f"快速规则: {len(CONFIG['fast_rules'])} 条")
     print()
 
 
@@ -264,7 +291,7 @@ async def on_cleanup(app: web.Application):
 
 
 def main():
-    port = int(sys.argv[1]) if len(sys.argv) > 1 else 30081
+    port = int(sys.argv[1]) if len(sys.argv) > 1 else CONFIG["server"]["port"]
     print_startup_info(port)
 
     app = create_app()
