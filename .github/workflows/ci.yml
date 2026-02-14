@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install aiohttp
+
+      - name: Syntax check
+        run: |
+          python -c "import ast; ast.parse(open('router.py').read()); print('router.py OK')"
+          python -c "import ast; ast.parse(open('server.py').read()); print('server.py OK')"
+
+      - name: Router unit tests
+        run: python router.py
+
+  docker-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Docker image
+        run: docker build -t smart-router:test .
+
+      - name: Verify container starts
+        run: |
+          docker run -d --name sr-test \
+            -e NEW_API_URL=http://localhost:30080/v1/chat/completions \
+            -e NEW_API_KEY=test-key \
+            -p 30081:30081 smart-router:test
+          sleep 3
+          curl -sf http://localhost:30081/ | python3 -c "
+          import sys,json; d=json.load(sys.stdin)
+          assert d['service'] == 'SmartRouter'
+          assert d['mode'] == 'transparent-proxy'
+          print('Container health check passed')
+          "
+          docker stop sr-test

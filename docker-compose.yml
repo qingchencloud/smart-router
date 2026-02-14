@@ -1,0 +1,17 @@
+services:
+  smart-router:
+    build: .
+    container_name: smart-router
+    restart: always
+    ports:
+      - "${SMART_ROUTER_PORT:-30081}:30081"
+    env_file:
+      - .env
+    environment:
+      - NEW_API_URL=${NEW_API_URL:-http://host.docker.internal:30080/v1/chat/completions}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+networks:
+  default:
+    name: smart-network
